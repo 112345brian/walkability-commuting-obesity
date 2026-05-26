@@ -1,0 +1,653 @@
+---
+title: "Walkability, Active Commuting, and Obesity"
+author: "Brian Powers"
+date: 2026-05-01
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: false
+    number-sections: true
+    embed-resources: true
+execute:
+  echo: false
+  warning: false
+  message: false
+  cache: true
+editor: visual
+bibliography: ../references.bib
+---
+
+```{r packages}
+#| cache: false
+library(ggplot2)
+library(dplyr)
+library(here)
+library(ggtext)
+library(marginaleffects)
+library(sf)
+library(mediation)
+library(modelsummary)
+```
+
+```{r helpers}
+#| cache: false
+helper_path <- here::here("R", "helpers.R")
+
+if (file.exists(helper_path)) {
+  source(helper_path)
+} else {
+  stop("helpers.R not found at: ", helper_path)
+}
+```
+
+```{r data-import}
+#| cache: false
+analysis_path <- here::here("data", "processed", "analysis.rds")
+cbsa_boundaries_path <- here::here("data", "processed", "cbsa-boundaries.rds")
+state_boundaries_path <- here::here("data", "processed", "state-boundaries-lower48.rds")
+script_path <- here::here("scripts", "00-run-pipeline.R")
+required_analysis_columns <- c(
+  "pct_nh_black",
+  "pct_hispanic",
+  "census_division"
+)
+
+run_pipeline <- function() {
+  if (!file.exists(script_path)) {
+    stop("Pipeline script not found: ", script_path)
+  }
+  source(script_path)
+}
+
+if (!all(file.exists(c(analysis_path, cbsa_boundaries_path, state_boundaries_path)))) {
+  run_pipeline()
+} else {
+  analysis_columns <- names(readRDS(analysis_path))
+  if (!all(required_analysis_columns %in% analysis_columns)) {
+    run_pipeline()
+  }
+}
+
+if (!file.exists(analysis_path)) {
+  stop("analysis.rds was not created by the pipeline: ", analysis_path)
+}
+
+if (!file.exists(cbsa_boundaries_path) || !file.exists(state_boundaries_path)) {
+  stop("Map boundary files were not created by the pipeline.")
+}
+
+analysis <- readRDS(analysis_path)
+
+missing_analysis_columns <- setdiff(required_analysis_columns, names(analysis))
+if (length(missing_analysis_columns) > 0) {
+  stop(
+    "analysis.rds is missing required columns: ",
+    paste(missing_analysis_columns, collapse = ", "),
+    ". Run scripts/00-run-pipeline.R to rebuild it."
+  )
+}
+
+cbsa_boundaries <- sf::st_as_sf(readRDS(cbsa_boundaries_path))
+state_boundaries_lower48 <- sf::st_as_sf(readRDS(state_boundaries_path))
+```
+
+```{r models}
+#| cache: false
+confounder_controls <- ~ log_median_income + pct_65plus + pct_nh_black + pct_hispanic + census_division
+
+# Total effect: walkability -> obesity (Path C)
+walkability_obesity_total_model <- fixest::feols(
+  obesity_prevalence ~ walkability + .[confounder_controls],
+  data = analysis
+)
+
+# Full model: walkability + walk_share -> obesity (Path C' and Path B)
+walkability_obesity_mediated_model <- fixest::feols(
+  obesity_prevalence ~ walkability + walk_share + .[confounder_controls],
+  data = analysis
+)
+
+analysis <- analysis |>
+  mutate(
+    predicted_obesity_total_model = predict(walkability_obesity_total_model),
+    predicted_obesity_mediated_model = predict(walkability_obesity_mediated_model),
+    residual_obesity_total_model = obesity_prevalence - predicted_obesity_total_model,
+    residual_obesity_mediated_model = obesity_prevalence - predicted_obesity_mediated_model
+  )
+```
+
+```{r derived-report-data}
+analysis_by_income_tercile <- analysis %>%
+  mutate(
+    income_group = ntile(log_median_income, 3),
+    income_group = factor(
+      income_group,
+      levels = 1:3,
+      labels = c("Low income", "Middle income", "High income")
+    )
+  )
+
+obesity_residual_map_data <- cbsa_boundaries |>
+  inner_join(
+    analysis |>
+      mutate(GEOID = as.character(cbsa_code)) |>
+      dplyr::select(
+        GEOID,
+        msa_name,
+        obesity_prevalence,
+        walkability,
+        walk_share,
+        predicted_obesity_total_model,
+        predicted_obesity_mediated_model,
+        residual_obesity_total_model,
+        residual_obesity_mediated_model
+      ),
+    by = "GEOID"
+  ) |>
+  dplyr::filter(!substr(GEOID, 1, 2) %in% c("02", "15"))
+
+lower48_xlim  <- c(-125, -66)
+lower48_ylim  <- c(24, 50)
+residual_limit <- max(
+  abs(c(
+    obesity_residual_map_data$residual_obesity_total_model,
+    obesity_residual_map_data$residual_obesity_mediated_model
+  )),
+  na.rm = TRUE
+)
+```
+
+------------------------------------------------------------------------
+
+## The Problem
+
+*\[Write this last. Deliver as spoken narrative for the presentation.\]*
+
+- Obesity is a major public health burden [@world-health-organization_2025_obesity-overweight]
+
+- Physical activity reduces obesity; NEAT is the most accessible form for most people [@chung-etal_2018_nonexercise-activity-thermogenesis]
+
+- Walking is the most scalable NEAT intervention—no equipment, no gym, just infrastructure
+
+- Planning agencies invest heavily in pedestrian and commute infrastructure on exactly this logic
+
+- But commute walking is one behavioral channel among several—how much of the walkability–obesity association actually runs through it?
+
+- That's the question this analysis answers
+
+## The Bottom Line
+
+*\[Write this second-to-last. One paragraph: the finding, the 26%, and the policy implication in plain language. This is the first thing the client sees after the hook.\]*
+
+------------------------------------------------------------------------
+
+## Walkable Cities Are Different in More Ways Than One
+
+More walkable metropolitan areas tend to be wealthier, older, and more racially diverse than car-dependent ones—differences that are independently associated with obesity. If these factors are not accounted for, the walkability–obesity association conflates the built environment's role with underlying demographic and socioeconomic variation.
+
+```{r income-tercile}
+ggplot(analysis_by_income_tercile,
+       aes(x = income_group, y = walkability)) +
+  geom_boxplot() +
+  labs(
+    title = "Higher-income metros tend to be more walkable",
+    x = "Income group",
+    y = "Walkability index"
+  ) +
+  theme_minimal()
+
+#TODO: explain this box and whisker
+```
+
+If these factors are not accounted for, differences in obesity may be incorrectly attributed to walkability rather than to underlying socioeconomic and demographic variation.
+
+```{r viz-confounding}
+# Source: r_visualization_07.qmd
+# Unadjusted vs. adjusted walkability-obesity fitted lines
+
+unadjusted_walkability_obesity_model <- lm(obesity_prevalence ~ walkability, data = analysis)
+
+adjusted_walkability_obesity_model <- fixest::feols(
+  obesity_prevalence ~ walkability + .[confounder_controls],
+  data = analysis
+)
+
+walkability_sequence <- seq(
+  min(analysis$walkability, na.rm = TRUE),
+  max(analysis$walkability, na.rm = TRUE),
+  length.out = 300
+)
+
+unadjusted_obesity_predictions <- predict(
+  unadjusted_walkability_obesity_model,
+  newdata = data.frame(walkability = walkability_sequence),
+  interval = "confidence"
+)
+
+mean_log_income <- mean(analysis$log_median_income, na.rm = TRUE)
+mean_pct_65plus <- mean(analysis$pct_65plus, na.rm = TRUE)
+mean_pct_nh_black <- mean(analysis$pct_nh_black, na.rm = TRUE)
+mean_pct_hispanic <- mean(analysis$pct_hispanic, na.rm = TRUE)
+modal_census_division <- analysis |>
+  count(census_division, sort = TRUE) |>
+  slice(1) |>
+  pull(census_division)
+
+adjusted_obesity_predictions <- predict(
+  adjusted_walkability_obesity_model,
+  newdata = data.frame(
+    walkability       = walkability_sequence,
+    log_median_income = mean_log_income,
+    pct_65plus        = mean_pct_65plus,
+    pct_nh_black      = mean_pct_nh_black,
+    pct_hispanic      = mean_pct_hispanic,
+    census_division   = modal_census_division
+  )
+)
+
+obesity_prediction_comparison <- tibble(
+  walkability = walkability_sequence,
+  unadjusted_fit = unadjusted_obesity_predictions[, "fit"],
+  unadjusted_conf_low = unadjusted_obesity_predictions[, "lwr"],
+  unadjusted_conf_high = unadjusted_obesity_predictions[, "upr"],
+  adjusted_fit = adjusted_obesity_predictions,
+  attenuation_gap_low = pmin(unadjusted_obesity_predictions[, "fit"], adjusted_obesity_predictions),
+  attenuation_gap_high = pmax(unadjusted_obesity_predictions[, "fit"], adjusted_obesity_predictions)
+)
+
+label_x     <- quantile(walkability_sequence, 0.90)
+label_unadjusted <- approx(
+  obesity_prediction_comparison$walkability,
+  obesity_prediction_comparison$unadjusted_fit,
+  xout = label_x
+)$y
+label_adjusted <- approx(
+  obesity_prediction_comparison$walkability,
+  obesity_prediction_comparison$adjusted_fit,
+  xout = label_x
+)$y
+
+ggplot(obesity_prediction_comparison, aes(x = walkability)) +
+  geom_ribbon(
+    aes(
+      ymin = unadjusted_conf_low, 
+      ymax = unadjusted_conf_high), 
+    fill = "#D97C4F", alpha = 0.12) +
+  geom_ribbon(
+    aes(ymin = attenuation_gap_low, 
+        ymax = attenuation_gap_high), 
+    fill = "#AACFE0", alpha = 0.60) +
+  geom_line(
+    aes(
+      y = unadjusted_fit), 
+    color = "#D97C4F", 
+    linewidth = 1.1) +
+  geom_line(
+    aes(
+      y = adjusted_fit),   
+    color = "#3A7FA8", 
+    linewidth = 1.1) +
+  annotate(
+    "text", 
+    x = label_x + 0.6, 
+    y = label_unadjusted - 0.25,
+    label = "Unadjusted", 
+    color = "#D97C4F",
+    size = 3.8, 
+    hjust = 0, 
+    fontface = "bold") +
+  annotate(
+    "text", 
+    x = label_x + 0.6, 
+    y = label_adjusted + 0.25,
+    label = "Adjusted for\nincome, age,\nrace, ethnicity\n& division", 
+    color = "#3A7FA8",
+    size = 3.8, 
+    hjust = 0, 
+    lineheight = 0.9, 
+    fontface = "bold") +
+  scale_x_continuous(expand = expansion(mult = c(0.02, 0.12))) +
+  scale_y_continuous(labels = function(x) paste0(x, "%")) +
+  coord_cartesian(clip = "off") +
+  labs(
+    title = "Walkability predicts lower obesity—but demographics and region explain much of the gap",
+    x     = "Walkability Index",
+    y     = "Obesity Prevalence"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title         = element_textbox_simple(size = 16, face = "bold",
+                                                width = unit(1, "npc"),
+                                                margin = margin(b = 8)),
+    axis.ticks         = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor   = element_blank(),
+    plot.margin        = margin(t = 24, r = 40, b = 12, l = 12),
+    legend.position    = "none"
+  )
+```
+
+The unadjusted line shows a strong negative association between walkability and obesity: more walkable metropolitan areas tend to have lower obesity rates. After adjusting for income, race, and age structure, this relationship becomes substantially weaker, indicating that much of the observed difference is explained by underlying demographic and socioeconomic factors.
+
+Taken at face value, the remaining association might suggest that walkability itself contributes to lower obesity. However, this interpretation leaves open an important question: through what mechanism would walkability produce this effect? The analysis that follows examines whether this relationship operates through changes in behavior, or whether the observed association reflects other factors.
+
+## From Association to Mechanism
+
+Adjusting for demographics isolates the walkability–obesity association but does not explain how it operates. To address this, we test a mediation framework: walkability may reduce obesity in part because it changes behavior, specifically by increasing how much people walk.
+
+Walk-to-work share serves as the behavioral mediator—a variable on the pathway between walkability and obesity. If walkability encourages walking, and walking reduces obesity, part of the observed association should run through this behavioral channel. The analytical variables and controls used throughout this analysis are:
+
+| Role | Variable | Operationalization | Source |
+|------------------|------------------|------------------|------------------|
+| Independent | Walkability | EPA National Walkability Index, tract scores aggregated to MSA | EPA [@epa_walkability] |
+| Mediator | Walk-to-work share | Share of workers whose primary commute mode is walking | ACS B08301 [@census_b08301] |
+| Dependent | Obesity prevalence | Age-adjusted percent of adults with BMI $\ge$ 30, tract estimates aggregated to MSA | CDC PLACES [@cdc_places] |
+| Control | Median household income | Log-transformed median household income | ACS B19013 [@census_b19013] |
+| Control | Share aged 65+ | Percent of population 65 and older | ACS B01001 [@census_b01001] |
+| Control | Share non-Hispanic Black | Percent non-Hispanic Black | ACS B03002 [@census_b03002] |
+| Control | Share Hispanic | Percent Hispanic | ACS B03002 [@census_b03002] |
+| Control | Census division | Nine-category fixed effect | Census Bureau [@census_delineation] |
+
+This framework yields two testable implications. Walkability should predict higher walk-to-work shares (Path A), and walk-to-work share should be associated with lower obesity net of walkability (Path B). The indirect effect—the product of those two paths—is what we ultimately test.
+
+### Walk-to-work share
+
+*\[Interpret — does walkability predict higher walk share? Does the relationship hold across income groups or only in wealthier metros?\]*
+
+If walkability increases physical activity, it should be reflected in commuting behavior. This section examines whether more walkable metropolitan areas have higher walk-to-work shares.
+
+```{r viz-path-a-walk}
+ggplot(
+  analysis_by_income_tercile,
+  aes(x = walkability, y = walk_share)
+) +
+  geom_point(
+    alpha = 0.35,
+    size = 2,
+    color = "gray35"
+  ) +
+  geom_smooth(
+    method = "lm",
+    se = TRUE,
+    linewidth = 0.9,
+    color = "firebrick"
+  ) +
+  scale_y_continuous(
+    labels = scales::percent_format(accuracy = 1)
+  ) +
+  labs(
+    title = "Walk commuting and walkability",
+    subtitle = "By metropolitan income tercile",
+    x = "Walkability Index",
+    y = "Walk-to-Work Share (%)"
+  ) +
+  facet_wrap(~ income_group, nrow = 1) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = ggtext::element_textbox_simple(
+      size = 18,
+      face = "bold",
+      width = unit(1, "npc"),
+      margin = margin(b = 10)
+    ),
+    plot.subtitle = ggtext::element_textbox_simple(
+      size = 13,
+      width = unit(1, "npc"),
+      margin = margin(b = 15)
+    ),
+    plot.margin = margin(t = 30, r = 10, b = 10, l = 10)
+  )
+```
+
+Walkability is positively associated with walk-to-work share, but the relationship is modest. Across all income terciles, more walkable metropolitan areas tend to have slightly higher rates of walking to work, though the magnitude of this increase is small relative to the overall variation in the data.
+
+The pattern is broadly consistent across income groups, with no clear evidence that the relationship is substantially stronger in wealthier metros. Instead, the primary difference across terciles is in the distribution of observations: lower-income metros are concentrated at lower levels of walkability, while higher-income metros extend further into the upper range.
+
+------------------------------------------------------------------------
+
+## Testing the Behavioral Channel
+
+*\[This is the core question. Set up both links together: does walk share predict lower obesity (Path B), and does adding it to the model shrink the walkability coefficient (C vs. C′)? These two visualizations together make the argument — or don't.\]*
+
+The relationship between walkability and walk-to-work share is weak, providing little evidence that walkability substantially changes commuting behavior. This does not support a strong behavioral mediation pathway.
+
+We nevertheless examine whether walk-to-work share is associated with lower obesity, holding walkability constant (Path B). This allows us to assess whether variation in walking behavior—however limited—corresponds to meaningful differences in health outcomes.
+
+```{r viz-path-b}
+path_b_prediction_grid <- tibble(
+  walk_share = seq(
+    min(analysis$walk_share, na.rm = TRUE),
+    max(analysis$walk_share, na.rm = TRUE),
+    length.out = 100
+  ),
+  walkability = mean(analysis$walkability, na.rm = TRUE),
+  log_median_income = mean(analysis$log_median_income, na.rm = TRUE),
+  pct_65plus = mean(analysis$pct_65plus, na.rm = TRUE),
+  pct_nh_black = mean(analysis$pct_nh_black, na.rm = TRUE),
+  pct_hispanic = mean(analysis$pct_hispanic, na.rm = TRUE),
+  census_division = modal_census_division
+)
+
+path_b_predictions <- marginaleffects::predictions(
+  walkability_obesity_mediated_model,
+  newdata = path_b_prediction_grid
+)
+
+ggplot(path_b_predictions, aes(x = walk_share, y = estimate)) +
+  geom_ribbon(
+    aes(ymin = conf.low, ymax = conf.high),
+    alpha = 0.2
+  ) +
+  geom_line(linewidth = 1, color = "firebrick") +
+  scale_x_continuous(labels = scales::percent_format()) +
+  scale_y_continuous(labels = function(x) paste0(x, "%")) +
+  labs(
+    title = "Predicted obesity across levels of walk-to-work share",
+    subtitle = "Holding walkability, income, age, race, ethnicity, and Census division constant",
+    x = "Walk-to-Work Share",
+    y = "Predicted Obesity Prevalence (%)"
+  ) +
+  theme_minimal()
+```
+
+*\[Interpret the Path B figure — does walk share predict lower obesity net of walkability? Strong or weak relationship?\]*
+
+Walk-to-work share is strongly associated with lower obesity when holding walkability and other factors constant. For each increase in percentage of walk-to-work share, obesity prevalence falls by a percentage point, indicating that differences in walking behavior are meaningfully related to health outcomes.
+
+However, earlier results showed that walkability produces only modest increases in walking behavior. Taken together, this suggests that while walking itself is strongly related to health outcomes, walkability does not appear to meaningfully shift behavior enough for this pathway to explain the overall relationship.
+
+### How Much of the Gap Does Walking Actually Explain?
+
+To assess this more formally, we estimate the indirect effect of walkability operating through walk-to-work share.
+
+We compare the walkability–obesity coefficient before and after adding walk-to-work share. If commuting behavior mediates the relationship, the walkability coefficient should shrink substantially toward zero after this adjustment.
+
+```{r viz-coef-comparison}
+# TODO: dot-and-whisker plot — walkability coefficient from walkability_obesity_total_model vs.
+# walkability_obesity_mediated_model, with 95% CIs, on the same axis.
+# Annotate with bootstrap indirect effect and proportion mediated.
+
+coef_compare <- dplyr::bind_rows(
+  modelsummary::get_estimates(walkability_obesity_total_model) |>
+    dplyr::mutate(model = "Without walk-to-work share"),
+
+  modelsummary::get_estimates(walkability_obesity_mediated_model) |>
+    dplyr::mutate(model = "With walk-to-work share")
+) |>
+  dplyr::filter(term == "walkability") |>
+  dplyr::mutate(
+    model = factor(
+      model,
+      levels = c("With walk-to-work share", "Without walk-to-work share")
+    )
+  )
+
+ggplot(coef_compare, aes(x = estimate, y = model)) +
+  geom_point(size = 3) +
+  geom_errorbar(
+    aes(xmin = conf.low, xmax = conf.high),
+    height = 0.15,
+    orientation = "y"
+  ) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  labs(
+    title = "Little change after adding walk-to-work share",
+    subtitle = "Walkability coefficient remains similar with\nand without the mediator",
+    x = "Change in obesity prevalence (%)",
+    y = NULL
+  ) +
+  theme_minimal()
+```
+
+*\[Interpret the coefficient comparison — does the walkability–obesity association shrink when walk share is added? Report the bootstrap result and proportion mediated. If attenuation is weak, say so plainly.\]*
+
+The walkability–obesity association attenuates slightly after adding walk-to-work share, but the change is modest, indicating that commuting behavior explains little of the relationship.
+
+We can quantify how much of the overall association between walkability and obesity can be attributed to differences in commuting behavior using the `mediation` package in R.
+
+```{r bootstrap-indirect-effect}
+
+mediation_model_data <- analysis |>
+  tidyr::drop_na(
+    walkability,
+    walk_share,
+    obesity_prevalence,
+    log_median_income,
+    pct_65plus,
+    pct_nh_black,
+    pct_hispanic,
+    census_division
+  )
+
+mediator_walk_share_model <- lm(
+  walk_share ~ walkability + log_median_income + pct_65plus + pct_nh_black + pct_hispanic + census_division,
+  data = mediation_model_data
+)
+
+outcome_obesity_model <- lm(
+  obesity_prevalence ~ walkability + walk_share + log_median_income + pct_65plus + pct_nh_black + pct_hispanic + census_division,
+  data = mediation_model_data
+)
+
+mediation_effects <- mediation::mediate(
+  model.m = mediator_walk_share_model,
+  model.y = outcome_obesity_model,
+  treat = "walkability",
+  mediator = "walk_share",
+  boot = TRUE,
+  sims = 5000
+)
+
+mediation_summary <- summary(mediation_effects)
+
+mediation_summary_table <- format_mediation(mediation_summary)
+
+modelsummary::datasummary_df(
+  mediation_summary_table,
+  output = "markdown",
+  fmt = 3
+)
+```
+
+The estimated indirect effect is -0.119 (95% CI: -0.247 to -0.002; p = 0.048), indicating that walk-to-work share accounts for approximately 26% of the total walkability–obesity association. The indirect effect is statistically significant, providing evidence of a real behavioral channel: walkability predicts lower obesity in part because it increases walking, and walking is associated with lower obesity.
+
+The ACS captures commute trips only, so this estimate reflects one behavioral channel. Walkable built environments also induce walking to services, parks, and daily errands—pathways the ACS does not measure—as well as structural conditions like food environment, cost of living, and healthcare access that may affect obesity independently of behavior. The 26% is what commute walking alone accounts for; the remaining 74% is a mix of these other behavioral and ecological channels that this analysis cannot decompose. For planning agencies, this means the health case for walkability investment is not reducible to commute infrastructure—the full behavioral return requires environments that support everyday movement across all trip types.
+
+------------------------------------------------------------------------
+
+## What the Geography Tells Us
+
+*\[Set up the spatial check — after controlling for everything, where does unexplained obesity cluster? Does adding walk share reduce that clustering?\]*
+
+```{r viz-map-observed}
+# Source: r_visualization_06.qmd
+
+ggplot() +
+  geom_sf(data = state_boundaries_lower48,   fill = "gray95", color = "gray70", linewidth = 0.15) +
+  geom_sf(data = obesity_residual_map_data, aes(fill = obesity_prevalence), color = NA) +
+  scale_fill_viridis_c(option = "inferno", direction = -1,
+                       name = "Obesity\nprevalence (%)") +
+  labs(
+    title    = "Observed obesity prevalence across U.S. metropolitan areas",
+    subtitle = "CDC PLACES, most recent year available"
+  ) +
+  coord_sf(xlim = lower48_xlim, ylim = lower48_ylim, expand = FALSE) +
+  theme_void(base_size = 13) +
+  theme(
+    plot.title    = ggtext::element_textbox_simple(size = 17, face = "bold",
+                                                   width = grid::unit(1, "npc"),
+                                                   margin = margin(b = 10)),
+    plot.subtitle = element_text(size = 12, margin = margin(b = 12)),
+    legend.position = "right",
+    plot.margin   = margin(t = 20, r = 10, b = 10, l = 10)
+  )
+```
+
+```{r viz-map-residual-total}
+# Source: r_visualization_04_redo.qmd
+
+ggplot() +
+  geom_sf(data = state_boundaries_lower48,   fill = "gray95", color = "gray70", linewidth = 0.15) +
+  geom_sf(data = obesity_residual_map_data, aes(fill = residual_obesity_total_model), color = NA) +
+  scale_fill_distiller(palette = "RdBu", direction = -1,
+                       name = "Residual\nobesity (pp)",
+                       limits = c(-residual_limit, residual_limit)) +
+  coord_sf(xlim = lower48_xlim, ylim = lower48_ylim, expand = FALSE) +
+  labs(title = "Residual obesity after controlling for walkability alone") +
+  theme_void(base_size = 13)
+```
+
+```{r viz-map-residual-mediated}
+# Source: r_visualization_04_redo.qmd / r_visualization_06.qmd
+
+ggplot() +
+  geom_sf(data = state_boundaries_lower48,   fill = "gray95", color = "gray70", linewidth = 0.15) +
+  geom_sf(data = obesity_residual_map_data, aes(fill = residual_obesity_mediated_model), color = NA) +
+  scale_fill_distiller(palette = "RdBu", direction = -1,
+                       name = "Residual\nobesity (pp)",
+                       limits = c(-residual_limit, residual_limit)) +
+  coord_sf(xlim = lower48_xlim, ylim = lower48_ylim, expand = FALSE) +
+  labs(title = "Residual obesity after additionally controlling\nfor walk-to-work share") +
+  theme_void(base_size = 13)
+```
+
+*\[Interpret — does the residual map look more spatially random after adding walk share? What regions remain poorly explained and what might that suggest?\]*
+
+------------------------------------------------------------------------
+
+## Recommendations
+
+Walkability is associated with lower obesity across U.S. metropolitan areas, and approximately 26% of that association runs through commuting behavior. The Path B coefficient indicates that each percentage-point increase in walk-to-work share is associated with roughly a one percentage-point decrease in obesity prevalence, holding walkability and demographic controls constant. Across the observed range of walk-to-work share in U.S. metros—from near zero in the most car-dependent areas to around 10–12% in the densest cities—this implies a predicted obesity gap of several percentage points attributable to behavioral differences alone.
+
+This finding appears to contradict individual-level evidence that utilitarian commute walking has no significant effect on obesity—only leisure walking does [@kim-etal_2023_impacts-visual-street]. The most plausible reconciliation is that walk-to-work share at the MSA level reflects a broader walking environment: metros where people walk to work tend to be metros where people also walk to services, parks, and errands. The commute variable may be detecting the health signal of that fuller behavioral picture, not commute trips specifically.
+
+The implication for planning agencies is that the health return to walkability investment is unlikely to flow primarily through commute infrastructure. Pedestrian networks, mixed land use, and proximity to daily services—features that induce walking across all trip types—are more likely to shift the behavioral outcomes associated with lower obesity than interventions targeted narrowly at work-trip corridors. Commute infrastructure is not irrelevant, but it is one piece of a broader environment that shapes how much people move in daily life.
+
+These recommendations reflect associations across metropolitan areas at a single point in time, not before-and-after effects of specific interventions. This analysis cannot estimate what a given investment would produce in a specific city, nor can it rule out that unmeasured factors—residential selection, food environment, regional culture—account for part of the observed relationship.
+
+## Next Steps
+
+*\[Required by rubric. Three or four concrete extensions: BEA purchasing power parity to replace nominal income, individual-level survey data to decompose behavioral channels, multilevel model with partial pooling at state and division level, leisure walking or step-count data to test Kim et al.'s mechanism directly.\]*
+
+## Limitations
+
+This analysis tests a specific behavioral pathway: walkability $\rightarrow$ walk-to-work share $\rightarrow$ obesity. However, walk-to-work share captures only one dimension of behavior and may not reflect broader patterns of physical activity.
+
+More importantly, walkability may influence health through mechanisms that are not mediated by commuting behavior. These include structural features of the built environment—such as access to services, time use constraints, and cost of living—that can affect stress, diet, and overall health.
+
+As a result, a weak mediation result should not be interpreted as evidence that walkability has no effect on obesity. Rather, it indicates that the commuting behavior channel explains only a limited portion of the observed relationship.
+
+The walk-to-work variable also carries a selection concern. In less walkable metros, people who commute by foot are a self-selected minority—almost by definition more physically active than typical residents. In high-walkability metros, walking to work is more common and therefore less self-selected. Walk-to-work share may therefore conflate genuine behavioral differences across metros with compositional differences in who chooses to walk at all, attenuating the measured indirect effect.
+
+More fundamentally, the Baron-Kenny mediation framework assumes that the mediator-outcome path (Path B) is unconfounded—that no unmeasured third variable simultaneously causes both walk-to-work share and obesity independently of walkability. This assumption is untestable with observational cross-sectional data. The most plausible threat is residential selection: health-conscious residents may self-select into walkable metros, walk to work, and have lower obesity for reasons unrelated to their commute mode. Income, race, and age controls absorb part of this, but do not eliminate it. The estimated indirect effect should therefore be interpreted as a conditional association rather than a causal effect.
+
+------------------------------------------------------------------------
+
+## Data and Methods
+
+*\[Brief technical section for reproducibility. Cover: data sources and sample (364 MSAs), variable construction, model specifications, and the bootstrap procedure for the indirect effect.\]*
+
+Obesity prevalence comes from CDC PLACES [@cdc_places], walkability from the EPA National Walkability Index [@epa_walkability], commuting behavior from ACS Table B08301 [@census_b08301], and MSA boundaries from Census Bureau delineation files [@census_delineation].
+
+## References
